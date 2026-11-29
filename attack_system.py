@@ -264,6 +264,9 @@ class AttackSystem:
             with self.store.transaction(user_id) as (village, _):
                 if village[ATTACK_END_FIELD]:
                     raise AttackRejected("Your previous attack data is unavailable. Please contact the bot owner.")
+                next_attack = village["Attack #1 Timestamp"]
+                if now < next_attack:
+                    raise AttackRejected(f"You can attack again <t:{next_attack}:R>.")
                 th = village["Town Hall"]
                 if th not in self.bounds:
                     raise AttackRejected("Open a Chest to create your village before attacking.")
@@ -287,7 +290,7 @@ class AttackSystem:
     def count_chest(self, village, now=None):
         now = int(time.time()) if now is None else int(now)
         end = village.get(ATTACK_END_FIELD, 0)
-        if end - ATTACK_DURATION <= now < end:
+        if end - ATTACK_DURATION <= now < end and village[ATTACK_CHESTS_FIELD] < ATTACK_REQUIRED_CHESTS:
             field = self.store.village_by_name[ATTACK_CHESTS_FIELD]
             village[field.name] = self.store._bounded_add(village[field.name], 1, field.data_type)
 
@@ -308,7 +311,7 @@ class AttackSystem:
                 continue
             values = {name: random.randint(*self.bounds[town_hall][name]) for name, unit_side, _, _ in self.units if unit_side == side}
             scores[side] = self.scaled_score(town_hall, self.score(values, side, kind), side, kind)
-        state = {"town_hall": town_hall, "type": kind, "offense": scores["Offense"] * (1 - NO_CLAN_CASTLE_PENALTY),
+        state = {"town_hall": town_hall, "type": kind, "offense": scores["Offense"],
                  "difficulty": scores["Defense"], "seed": random.getrandbits(128), "reward_ranges": self.rewards[town_hall]}
         return self._result(state)
 
@@ -375,7 +378,7 @@ class AttackSystem:
                     self._path(user_id).unlink(missing_ok=True)
                     return None
                 state["chests"] = village[ATTACK_CHESTS_FIELD]
-                if state["status"] == "active" and now >= state["end"]:
+                if state["status"] == "active" and (state["chests"] >= ATTACK_REQUIRED_CHESTS or now >= state["end"]):
                     if state["chests"] < ATTACK_REQUIRED_CHESTS:
                         state["status"] = "cancelled"
                         village[ATTACK_END_FIELD] = 0
