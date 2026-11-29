@@ -23,7 +23,8 @@ from types import SimpleNamespace
 
 import discord
 
-from attack_system import MAX_ATTACK_TOWN_HALL, ATTACK_DURATION, ATTACK_REQUIRED_CHESTS, AttackRejected, AttackSystem
+from combat_boosts import boosted_offense
+from attack_system import ATTACK_TYPES, MAX_ATTACK_TOWN_HALL, ATTACK_DURATION, ATTACK_REQUIRED_CHESTS, AttackRejected, AttackSystem
 from attack_views import AttackController, attack_thumbnail_url
 from notification_system import NotificationSystem
 from image_proxy import proxy_image_url, proxy_upgrade_image_url
@@ -2733,11 +2734,12 @@ async def upgrade_slash(interaction: discord.Interaction, category: str, item: s
         await interaction.edit_original_response(content=_error_text(error), embed=None, view=None)
 
 
-@bot.tree.command(name="view", description="View resource collectors or upgrades in progress.")
+@bot.tree.command(name="view", description="View upgrades, attack scores, or resource collectors.")
 @app_commands.describe(category="What to view")
 @app_commands.choices(category=[
-    app_commands.Choice(name="Collectors", value="collectors"),
     app_commands.Choice(name="Upgrades", value="upgrades"),
+    app_commands.Choice(name="Attack", value="attack"),
+    app_commands.Choice(name="Collectors", value="collectors"),
 ])
 async def view_slash(interaction: discord.Interaction, category: str):
     if not await enforce_chester_channel(interaction, ephemeral=False):
@@ -2746,8 +2748,24 @@ async def view_slash(interaction: discord.Interaction, category: str):
         await _view_collectors(interaction)
     elif category == "upgrades":
         await _view_upgrades(interaction)
+    elif category == "attack":
+        village, _ = save_store.player_values(interaction.user.id)
+        th = village["Town Hall"]
+        if not attack_system.ready or th not in attack_system.benchmarks:
+            await interaction.response.send_message("Attack scores are unavailable for this Town Hall.", ephemeral=False)
+            return
+        offense = boosted_offense(village, save_store.village_by_name, attack_system.bounds[th],
+                                  attack_system.boost_targets, int(time.time()))
+        embed = discord.Embed(title=f"Town Hall {th} attack scores", description="Scores are shown as current / Town Hall maximum.", color=discord.Color.blue())
+        for kind in ATTACK_TYPES:
+            for side, values in (("Offense", offense), ("Defense", village)):
+                raw = attack_system.score(values, side, kind)
+                maximum = attack_system.benchmarks[th][f"Max {side} {kind}"]
+                scaled = attack_system.scaled_score(th, raw, side, kind)
+                embed.add_field(name=f"{kind} {side}", value=f"Score: {raw:,.0f}/{maximum:,.0f}\nScaled: {scaled:.3f}/1.000", inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=False)
     else:
-        await interaction.response.send_message("Choose Collectors or Upgrades.", ephemeral=False)
+        await interaction.response.send_message("Choose Upgrades, Attack, or Collectors.", ephemeral=False)
 
 
 async def _view_upgrades(interaction: discord.Interaction):
@@ -2995,7 +3013,7 @@ def _remaining_pages(entries, town_hall, sort_order=None, category=None, unowned
 
 
 def _page_jump_size(page_count):
-    return math.ceil(math.sqrt(max(1, page_count)))
+    return math.isqrt(max(1, page_count))
 
 
 class RemainingUpgradesView(discord.ui.View):
@@ -3035,7 +3053,7 @@ class RemainingUpgradesView(discord.ui.View):
             return False
         return True
 
-    async def _move(self, interaction, direction):
+    async def _move(self, interaction, direction=0, *, target=None):
         async with self._page_lock:
             if self.is_finished():
                 return
@@ -3091,9 +3109,6 @@ def _loot_table_pages(town_hall, rarity=None):
     rarity_order = {name: index for index, name in enumerate(XP_REWARDS.keys())}
     active.sort(key=lambda entry: -rarity_order.get(entry[0].name.lower(), -1))
     total_weight = sum(category.weight for category, items in active)
-    splits = "\n".join(f"**{category.name.title()}:** {_format_percentage(100 * category.weight / total_weight)}"
-                       for category, items in active
-                       if rarity is None or category.name.casefold() == rarity.casefold())
     pages = []
     selected = [(category, items) for category, items in active
                 if rarity is None or category.name.casefold() == rarity.casefold()]
@@ -3102,14 +3117,9 @@ def _loot_table_pages(town_hall, rarity=None):
     for category, items in selected:
         rarity_chance = category.weight / total_weight
         item_total = sum(item.weight for item in items)
-        prefix = (
-            f"**Rarity splits**\n{splits}\n\n"
-            "Each reward shows its chance within this rarity and its overall chance per Chest.\n"
-            "Base table odds; collection ownership and equipment eligibility can change your actual odds.\n\n"
-        )
         chunks = []
         lines = []
-        length = len(prefix)
+        length = 0
         for item in items:
             detail = ""
             extra = (item.extra_field or "").strip()
@@ -3127,15 +3137,15 @@ def _loot_table_pages(town_hall, rarity=None):
             if lines and length + len(line) + 1 > 3800:
                 chunks.append(lines)
                 lines = []
-                length = len(prefix)
+                length = 0
             lines.append(line)
             length += len(line) + 1
         if lines:
             chunks.append(lines)
         for chunk in chunks:
             pages.append(discord.Embed(
-                title=f"Town Hall {town_hall} Loot Table — {category.name.title()}",
-                description=prefix + "\n".join(chunk),
+                title=f"Town Hall {town_hall} Loot Table — {category.name.title()} ({_format_percentage(100 * rarity_chance)})",
+                description="\n".join(chunk),
                 color=RARITY_COLORS.get(category.name.lower(), discord.Color.blue()),
             ))
     icon = proxy_image_url(TOWN_HALL_PROFILE_IMAGES.get(town_hall))
@@ -3146,8 +3156,32 @@ def _loot_table_pages(town_hall, rarity=None):
     return pages
 
 
+class LootRarityView(RemainingUpgradesView):
+    def __init__(self, user_id, pages, rarity):
+        self.groups = {}
+        for i, embed in enumerate(pages):
+            name = embed.title.rsplit(" — ", 1)[1].split(" (", 1)[0]
+            self.groups.setdefault(name.casefold(), []).append(i)
+        super().__init__(user_id, pages, command="loot_table")
+        self.page = self.groups[rarity][0] if rarity in self.groups else 0
+        self._update_buttons()
+
+    def _update_buttons(self):
+        self.clear_items()
+        for name in ("common", "rare", "epic", "legendary"):
+            indices = self.groups.get(name, [])
+            selected = self.page in indices
+            button = discord.ui.Button(label=name.title(), disabled=not indices or (selected and len(indices) == 1),
+                                       style=discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary)
+            async def choose(interaction, pages=indices):
+                target = pages[(pages.index(self.page) + 1) % len(pages)] if self.page in pages else pages[0]
+                await self._move(interaction, target=target)
+            button.callback = choose
+            self.add_item(button)
+
+
 @bot.tree.command(name="loot_table", description="Show a Town Hall loot table with rarity and reward percentages.")
-@app_commands.describe(town_hall=f"Town Hall level from 1 to {MAX_TOWN_HALL_LEVEL}", rarity="Show only this rarity or leave blank for all rarities")
+@app_commands.describe(town_hall=f"Town Hall level from 1 to {MAX_TOWN_HALL_LEVEL}", rarity="Choose the rarity shown first")
 @app_commands.choices(rarity=[
     app_commands.Choice(name="Common", value="common"),
     app_commands.Choice(name="Rare", value="rare"),
@@ -3159,7 +3193,7 @@ async def loot_table_slash(interaction: discord.Interaction, town_hall: app_comm
         return
     await interaction.response.defer(thinking=True)
     try:
-        pages = await asyncio.to_thread(_loot_table_pages, town_hall, rarity)
+        pages = await asyncio.to_thread(_loot_table_pages, town_hall)
         if not pages:
             raise LootRollRejected("No loot rewards are available for this selection.")
     except LootRollRejected as error:
@@ -3172,11 +3206,8 @@ async def loot_table_slash(interaction: discord.Interaction, town_hall: app_comm
             embed=None, view=None,
         )
         return
-    if len(pages) == 1:
-        await interaction.edit_original_response(content=None, embed=pages[0], view=None)
-    else:
-        view = RemainingUpgradesView(interaction.user.id, pages, command="loot_table")
-        view.message = await interaction.edit_original_response(content=None, embed=pages[0], view=view)
+    view = LootRarityView(interaction.user.id, pages, rarity)
+    view.message = await interaction.edit_original_response(content=None, embed=pages[view.page], view=view)
 
 
 def _filter_remaining(entries, village, collection, exclude):
@@ -4294,7 +4325,7 @@ async def help_slash(
         ("leaderboard", "Shows the top ten players and your placement for a selected statistic."),
         ("profile", "Shows nonzero saved values by category and groups walls by level."),
         ("upgrade", "Choose category, item, optional target level and quantity, then confirm payment with resources or Hammers/Wall Rings."),
-        ("view", "Choose Collectors for production and capacity or Upgrades for upgrade status."),
+        ("view", "View upgrades in progress, attack scores, or collector production and capacity."),
         ("history", "Shows your ten most recent attacks or completed upgrades."),
         ("remaining", "Lists remaining Town Hall requirements with page controls."),
         ("cancel_upgrade", "Cancels an active item or slot and refunds half its cost."),
@@ -4438,6 +4469,8 @@ def _profile_categories():
 
 
 def _profile_value(name: str, value: int) -> str:
+    if re.fullmatch(r"(?:Builder|Researcher) #\d+ Upgrade|Upgrade #\d+ Name", name):
+        return upgrade_system.name_by_serial.get(value, f"Unknown upgrade ({value})")
     if name in {"Last Resource Check", "Last Obstacle Check"} or name.endswith(" Timestamp") or re.fullmatch(r"(?:Builder|Researcher|Upgrade) #\d+ Time", name):
         return f"<t:{value}:R>" if value > 0 else "Not set"
     return f"{value:,}"
@@ -4445,7 +4478,10 @@ def _profile_value(name: str, value: int) -> str:
 
 def _profile_lines(values: List[Tuple[str, int]], capacities=None, show_empty_capacity=False) -> List[str]:
     capacities = capacities or {}
-    visible = [(name, value) for name, value in values if value > 0 or (show_empty_capacity and capacities.get(name, 0) > 0)]
+    amounts = dict(values)
+    visible = [(name, value) for name, value in values if value > 0 or (show_empty_capacity and capacities.get(name, 0) > 0)
+               or (re.fullmatch(r"(?:Builder|Researcher) #\d+ Upgrade|Upgrade #\d+ Name", name)
+                   and amounts.get(name.rsplit(" ", 1)[0] + " Time", 0) > 0)]
     walls = sorted(
         (int(match.group(1)), value)
         for name, value in visible
@@ -4546,49 +4582,43 @@ def _profile_category_embeds(target_id, target_name, category):
 
 
 def _profile_report(target_id, target_name):
-    pages, labels = [], []
-    sections = [(category, _profile_category_embeds(target_id, target_name, category))
-                for category in _profile_categories()]
-    sections.sort(key=lambda pair: (pair[0] != "Currency", len(pair[1]) == 1))
-    for category, section in sections:
-        for number, embed in enumerate(section, 1):
-            pages.append(embed)
-            labels.append(category if len(section) == 1 else f"{category} ({number}/{len(section)})")
-    return pages, labels
-
-
-class ProfilePageSelect(discord.ui.Select):
-    def __init__(self, labels, start, selected, row):
-        options = [discord.SelectOption(label=label[:100], value=str(index), default=index == selected)
-                   for index, label in enumerate(labels[start:start + 25], start=start)]
-        end = start + len(options)
-        placeholder = f"Profile pages {start + 1}–{end}: {options[0].label} to {options[-1].label}"
-        super().__init__(placeholder=placeholder[:150], options=options, row=row)
-
-    async def callback(self, interaction):
-        await self.view._move(interaction, int(self.values[0]) - self.view.page)
+    categories = sorted(_profile_categories(), key=lambda category: category != "Currency")
+    return {category: _profile_category_embeds(target_id, target_name, category) for category in categories}
 
 
 class ProfileView(RemainingUpgradesView):
-    def __init__(self, user_id, pages, labels):
-        self.labels = labels
+    def __init__(self, user_id, sections):
+        self.sections = sections
+        self.starts = {}
+        pages = []
+        for name, section in sections.items():
+            self.starts[name] = len(pages)
+            pages.extend(section)
         super().__init__(user_id, pages, command="profile")
 
     def _update_buttons(self):
-        super()._update_buttons()
-        self.remove_item(self.jump_back)
-        self.remove_item(self.jump_forward)
-        for item in list(self.children):
-            if isinstance(item, discord.ui.Select):
-                self.remove_item(item)
-            else:
-                item.row = 0
-        start = (self.page // 100) * 100
-        for row, offset in enumerate(range(start, min(start + 100, len(self.pages)), 25), start=1):
-            self.add_item(ProfilePageSelect(self.labels, offset, self.page, row))
+        self.clear_items()
+        category = next(name for name in reversed(self.starts) if self.starts[name] <= self.page)
+        names = list(self.sections)
+        for offset in range(0, len(names), 25):
+            menu = discord.ui.Select(placeholder="Choose a profile section", row=offset // 25,
+                options=[discord.SelectOption(label=name, value=name, default=name == category) for name in names[offset:offset + 25]])
+            async def select(interaction, control=menu):
+                await self._move(interaction, target=self.starts[control.values[0]])
+            menu.callback = select
+            self.add_item(menu)
+        start = self.starts[category]
+        for index in range(4):
+            button = discord.ui.Button(label=f"Page {index + 1}", row=(len(names) + 24) // 25,
+                disabled=index >= len(self.sections[category]) or self.page == start + index,
+                style=discord.ButtonStyle.primary if self.page == start + index else discord.ButtonStyle.secondary)
+            async def choose(interaction, target=start + index):
+                await self._move(interaction, target=target)
+            button.callback = choose
+            self.add_item(button)
 
 
-@bot.tree.command(name="profile", description="Browse a player’s profile using the page dropdown.")
+@bot.tree.command(name="profile", description="Browse a player’s profile by section and page.")
 @app_commands.describe(user_id="Discord user ID for a player including someone outside this server")
 async def profile_slash(interaction: discord.Interaction, user_id: Optional[str] = None):
     if not await enforce_chester_channel(interaction):
@@ -4608,9 +4638,9 @@ async def profile_slash(interaction: discord.Interaction, user_id: Optional[str]
         return
     await interaction.response.defer(thinking=True)
     try:
-        pages, labels = await asyncio.to_thread(_profile_report, target_id, target_name)
-        view = ProfileView(interaction.user.id, pages, labels)
-        await interaction.edit_original_response(embed=pages[0], view=view)
+        sections = await asyncio.to_thread(_profile_report, target_id, target_name)
+        view = ProfileView(interaction.user.id, sections)
+        await interaction.edit_original_response(embed=view.pages[0], view=view)
         view.message = await interaction.original_response()
     except Exception:
         log.exception("Could not load profile for %s", target_id)
