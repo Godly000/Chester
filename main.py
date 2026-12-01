@@ -3058,7 +3058,8 @@ class RemainingUpgradesView(discord.ui.View):
             if self.is_finished():
                 return
             previous_page = self.page
-            self.page = min(len(self.pages) - 1, max(0, self.page + direction))
+            destination = self.page + direction if target is None else target
+            self.page = min(len(self.pages) - 1, max(0, destination))
             self._update_buttons()
             try:
                 await interaction.edit_original_response(embed=self.pages[self.page], view=self)
